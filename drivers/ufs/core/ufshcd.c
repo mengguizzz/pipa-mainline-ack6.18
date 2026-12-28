@@ -28,7 +28,6 @@
 #include <scsi/scsi_dbg.h>
 #include <scsi/scsi_driver.h>
 #include <scsi/scsi_eh.h>
-#include <scsi/ufs/ioctl.h>
 #include <ufs/ufs.h>
 #include "ufshcd-priv.h"
 #include <ufs/ufs_quirks.h>
@@ -3312,8 +3311,14 @@ retry:
 		/* MCQ mode */
 		if (hba->mcq_enabled) {
 			/* successfully cleared the command, retry if needed */
-			if (ufshcd_clear_cmd(hba, lrbp->task_tag) == 0)
+			if (ufshcd_clear_cmd(hba, lrbp->task_tag) == 0) {
+				if (ufshcd_get_tr_ocs(lrbp, NULL) == OCS_SUCCESS) {
+					time_left = 1;
+					goto retry;
+				}
 				err = -EAGAIN;
+			}
+			try_wait_for_completion(&hba->dev_cmd.complete);
 			return err;
 		}
 
@@ -3388,6 +3393,7 @@ static int ufshcd_issue_dev_cmd(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 {
 	int err;
 
+	reinit_completion(&hba->dev_cmd.complete);
 	ufshcd_add_query_upiu_trace(hba, UFS_QUERY_SEND, lrbp->ucd_req_ptr);
 	ufshcd_send_command(hba, tag, hba->dev_cmd_queue);
 	err = ufshcd_wait_for_dev_cmd(hba, lrbp, timeout);
@@ -4657,10 +4663,20 @@ EXPORT_SYMBOL_GPL(ufshcd_uic_change_pwr_mode);
 
 int ufshcd_link_recovery(struct ufs_hba *hba)
 {
+	u32 saved_err, saved_uic_err;
 	int ret;
 	unsigned long flags;
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
+	/*
+	 * The errors saved so far are handled by this full reset, so cache and
+	 * clear them first, in case new errors are generated during recovery.
+	 */
+	saved_err = hba->saved_err;
+	saved_uic_err = hba->saved_uic_err;
+	hba->saved_err = 0;
+	hba->saved_uic_err = 0;
+	hba->force_reset = false;
 	hba->ufshcd_state = UFSHCD_STATE_RESET;
 	ufshcd_set_eh_in_progress(hba);
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
@@ -4671,8 +4687,11 @@ int ufshcd_link_recovery(struct ufs_hba *hba)
 	ret = ufshcd_host_reset_and_restore(hba);
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
-	if (ret)
+	if (ret) {
 		hba->ufshcd_state = UFSHCD_STATE_ERROR;
+		hba->saved_err |= saved_err;
+		hba->saved_uic_err |= saved_uic_err;
+	}
 	ufshcd_clear_eh_in_progress(hba);
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
@@ -6971,6 +6990,23 @@ out:
 	return ret != 0;
 }
 
+/*
+ * Whether a runtime PM callback of the WLUN runs __ufshcd_wl_suspend() or
+ * __ufshcd_wl_resume().
+ */
+static bool ufshcd_in_wl_rpm_callback(struct ufs_hba *hba)
+{
+#ifdef CONFIG_PM
+	enum rpm_status status =
+		READ_ONCE(hba->ufs_device_wlun->sdev_gendev.power.runtime_status);
+
+	return READ_ONCE(hba->pm_op_in_progress) &&
+	       (status == RPM_SUSPENDING || status == RPM_RESUMING);
+#else
+	return false;
+#endif
+}
+
 /**
  * ufshcd_err_handler - handle UFS errors that require s/w attention
  * @work: pointer to work structure
@@ -7000,21 +7036,14 @@ static void ufshcd_err_handler(struct work_struct *work)
 		 * runtime resume. This avoids potential deadlocks that could
 		 * happen if we tried to resume the device while a PM operation
 		 * is already in progress.
+		 *
+		 * Do this only while the PM callbacks run for a runtime PM
+		 * operation. The system PM and poweroff callbacks hold
+		 * host_sem, and shutting_down makes the regular path below
+		 * stop, so it does not reset the link concurrently with them.
 		 */
 		ufshcd_rpm_get_noresume(hba);
-		/*
-		 * System sleep owns host_sem until W-LUN resume completes.
-		 * Do not bypass it and reset the host concurrently with resume.
-		 * Keep the no-wait path for runtime PM, which does not own that
-		 * semaphore across its suspend/resume pair.
-		 */
-		if (hba->pm_op_in_progress &&
-		    !READ_ONCE(hba->system_suspending)) {
-			dev_warn_ratelimited(hba->dev,
-				"ufs-pm-audit: EH recovery during PM sys_suspended=%d system_suspending=%d runtime=%d link=%d dev=%d\n",
-				hba->is_sys_suspended, hba->system_suspending,
-				pm_runtime_active(hba->dev), hba->uic_link_state,
-				hba->curr_dev_pwr_mode);
+		if (ufshcd_in_wl_rpm_callback(hba)) {
 			ufshcd_link_recovery(hba);
 			ufshcd_rpm_put(hba);
 			return;
@@ -9503,77 +9532,6 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
 	.ondemand_data.downdifferential	= 5,
 };
 
-static int ufshcd_legacy_query_ioctl(struct ufs_hba *hba, u8 lun,
-				   void __user *buffer)
-{
-	struct ufs_ioctl_query_data query;
-	u8 __user *user_data = buffer;
-	u8 *desc;
-	u8 index;
-	int length, err;
-
-	if (copy_from_user(&query, buffer, sizeof(query)))
-		return -EFAULT;
-	if (query.opcode != UPIU_QUERY_OPCODE_READ_DESC)
-		return -EINVAL;
-
-	switch (query.idn) {
-	case QUERY_DESC_IDN_DEVICE:
-	case QUERY_DESC_IDN_CONFIGURATION:
-	case QUERY_DESC_IDN_INTERCONNECT:
-	case QUERY_DESC_IDN_GEOMETRY:
-	case QUERY_DESC_IDN_POWER:
-		index = 0;
-		break;
-	case QUERY_DESC_IDN_UNIT:
-		if (!ufs_is_valid_unit_desc_lun(&hba->dev_info, lun))
-			return -EINVAL;
-		index = lun;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	length = min_t(int, QUERY_DESC_MAX_SIZE, query.buf_size);
-	if (length < QUERY_DESC_MIN_SIZE)
-		return -EINVAL;
-	desc = kzalloc(length, GFP_KERNEL);
-	if (!desc)
-		return -ENOMEM;
-	err = ufshcd_query_descriptor_retry(hba, query.opcode, query.idn,
-					    index, 0, desc, &length);
-	if (!err) {
-		query.buf_size = min_t(int, query.buf_size, length);
-		if (copy_to_user(buffer, &query, sizeof(query)) ||
-		    copy_to_user(user_data + sizeof(query), desc, query.buf_size))
-			err = -EFAULT;
-	}
-	dev_info_ratelimited(hba->dev,
-		"pipa-ufs-query: lun=%#x idn=%#x size=%u ret=%d\n",
-		lun, query.idn, query.buf_size, err);
-	kfree(desc);
-	return err;
-}
-
-static int ufshcd_legacy_ioctl(struct scsi_device *sdev, unsigned int cmd,
-			       void __user *buffer)
-{
-	struct ufs_hba *hba = shost_priv(sdev->host);
-	int err;
-
-	if (cmd != UFS_IOCTL_QUERY || !of_machine_is_compatible("xiaomi,pipa"))
-		return -ENOIOCTLCMD;
-	if (!buffer)
-		return -EINVAL;
-	err = pm_runtime_resume_and_get(hba->dev);
-	if (err < 0)
-		return err;
-	err = ufshcd_legacy_query_ioctl(hba,
-				ufshcd_scsi_to_upiu_lun(sdev->lun), buffer);
-	pm_runtime_put_sync(hba->dev);
-	return err;
-}
-
 static const struct scsi_host_template ufshcd_driver_template = {
 	.module			= THIS_MODULE,
 	.name			= UFSHCD,
@@ -9589,10 +9547,6 @@ static const struct scsi_host_template ufshcd_driver_template = {
 	.eh_device_reset_handler = ufshcd_eh_device_reset_handler,
 	.eh_host_reset_handler   = ufshcd_eh_host_reset_handler,
 	.eh_timed_out		= ufshcd_eh_timed_out,
-	.ioctl			= ufshcd_legacy_ioctl,
-#ifdef CONFIG_COMPAT
-	.compat_ioctl		= ufshcd_legacy_ioctl,
-#endif
 	.this_id		= -1,
 	.sg_tablesize		= SG_ALL,
 	.max_segment_size	= PRDT_DATA_BYTE_COUNT_MAX,
@@ -9973,9 +9927,6 @@ static int ufshcd_hba_init(struct ufs_hba *hba)
 	if (err)
 		goto out_disable_vreg;
 
-	ufs_debugfs_hba_init(hba);
-	ufs_fault_inject_hba_init(hba);
-
 	hba->is_powered = true;
 	goto out;
 
@@ -9997,7 +9948,6 @@ static void ufshcd_hba_exit(struct ufs_hba *hba)
 		ufshcd_exit_clk_gating(hba);
 		if (hba->eh_wq)
 			destroy_workqueue(hba->eh_wq);
-		ufs_debugfs_hba_exit(hba);
 		ufshcd_variant_hba_exit(hba);
 		ufshcd_setup_vreg(hba, false);
 		ufshcd_setup_clocks(hba, false);
@@ -10264,7 +10214,7 @@ static int __ufshcd_wl_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	enum ufs_dev_pwr_mode req_dev_pwr_mode;
 	enum uic_link_state req_link_state;
 
-	hba->pm_op_in_progress = true;
+	WRITE_ONCE(hba->pm_op_in_progress, true);
 	if (pm_op != UFS_SHUTDOWN_PM) {
 		pm_lvl = pm_op == UFS_RUNTIME_PM ?
 			 hba->rpm_lvl : hba->spm_lvl;
@@ -10437,7 +10387,7 @@ out:
 		hba->clk_gating.is_suspended = false;
 		ufshcd_release(hba);
 	}
-	hba->pm_op_in_progress = false;
+	WRITE_ONCE(hba->pm_op_in_progress, false);
 	return ret;
 }
 
@@ -10447,7 +10397,7 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	int ret;
 	enum uic_link_state old_link_state = hba->uic_link_state;
 
-	hba->pm_op_in_progress = true;
+	WRITE_ONCE(hba->pm_op_in_progress, true);
 
 	/*
 	 * Call vendor specific resume callback. As these callbacks may access
@@ -10468,11 +10418,6 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		} else {
 			dev_err(hba->dev, "%s: hibern8 exit failed %d\n",
 					__func__, ret);
-			dev_warn(hba->dev,
-				"ufs-pm-audit: resume recovery op=%d eh=%d sys_suspended=%d system_suspending=%d runtime=%d\n",
-				pm_op, ufshcd_eh_in_progress(hba),
-				hba->is_sys_suspended, hba->system_suspending,
-				pm_runtime_active(hba->dev));
 			/*
 			 * If the h8 exit fails during the runtime resume
 			 * process, it becomes stuck and cannot be recovered
@@ -10541,9 +10486,15 @@ vendor_suspend:
 out:
 	if (ret)
 		ufshcd_update_evt_hist(hba, UFS_EVT_WL_RES_ERR, (u32)ret);
-	hba->clk_gating.is_suspended = false;
-	ufshcd_release(hba);
-	hba->pm_op_in_progress = false;
+	/*
+	 * A failed runtime resume leaves the W-LUN RPM_SUSPENDED, so keep
+	 * is_suspended and the suspend hold for the next resume.
+	 */
+	if (!ret || pm_op != UFS_RUNTIME_PM) {
+		hba->clk_gating.is_suspended = false;
+		ufshcd_release(hba);
+	}
+	WRITE_ONCE(hba->pm_op_in_progress, false);
 	return ret;
 }
 
@@ -10589,7 +10540,7 @@ static int ufshcd_wl_runtime_resume(struct device *dev)
 #endif
 
 #ifdef CONFIG_PM_SLEEP
-static int ufshcd_wl_suspend(struct device *dev)
+static int ufshcd_wl_system_suspend(struct device *dev, enum ufs_pm_op pm_op)
 {
 	struct scsi_device *sdev = to_scsi_device(dev);
 	struct ufs_hba *hba;
@@ -10603,10 +10554,13 @@ static int ufshcd_wl_suspend(struct device *dev)
 	if (pm_runtime_suspended(dev))
 		goto out;
 
-	ret = __ufshcd_wl_suspend(hba, UFS_SYSTEM_PM);
+	ret = __ufshcd_wl_suspend(hba, pm_op);
 	if (ret) {
 		dev_err(&sdev->sdev_gendev, "%s failed: %d\n", __func__,  ret);
 		up(&hba->host_sem);
+		/* __ufshcd_wl_suspend() can return a positive status for UFS_SHUTDOWN_PM. */
+		if (ret > 0)
+			ret = -EBUSY;
 	}
 
 out:
@@ -10617,6 +10571,11 @@ out:
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
 
 	return ret;
+}
+
+static int ufshcd_wl_suspend(struct device *dev)
+{
+	return ufshcd_wl_system_suspend(dev, UFS_SYSTEM_PM);
 }
 
 static int ufshcd_wl_resume(struct device *dev)
@@ -10881,9 +10840,11 @@ void ufshcd_remove(struct ufs_hba *hba)
 {
 	if (hba->ufs_device_wlun)
 		ufshcd_rpm_get_sync(hba);
+	disable_work_sync(&hba->eeh_work);
 	ufs_hwmon_remove(hba);
 	ufs_bsg_remove(hba);
 	ufs_sysfs_remove_nodes(hba->dev);
+	ufs_debugfs_hba_exit(hba);
 	cancel_delayed_work_sync(&hba->ufs_rtc_update_work);
 	blk_mq_destroy_queue(hba->tmf_queue);
 	blk_put_queue(hba->tmf_queue);
@@ -11227,6 +11188,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	}
 	INIT_WORK(&hba->eh_work, ufshcd_err_handler);
 	INIT_WORK(&hba->eeh_work, ufshcd_exception_event_handler);
+	ufs_debugfs_ee_init(hba);
 
 	sema_init(&hba->host_sem, 1);
 
@@ -11356,6 +11318,8 @@ initialized:
 	ufs_sysfs_add_nodes(hba->dev);
 	hba->dme_qos_sysfs_handle = sysfs_get_dirent(hba->dev->kobj.sd,
 						     "dme_qos_notification");
+	ufs_debugfs_hba_init(hba);
+	ufs_fault_inject_hba_init(hba);
 	async_schedule(ufshcd_async_scan, hba);
 
 	trace_android_vh_ufs_update_sysfs(hba);
@@ -11446,11 +11410,7 @@ EXPORT_SYMBOL_GPL(ufshcd_suspend_prepare);
 #ifdef CONFIG_PM_SLEEP
 static int ufshcd_wl_poweroff(struct device *dev)
 {
-	struct scsi_device *sdev = to_scsi_device(dev);
-	struct ufs_hba *hba = shost_priv(sdev->host);
-
-	__ufshcd_wl_suspend(hba, UFS_SHUTDOWN_PM);
-	return 0;
+	return ufshcd_wl_system_suspend(dev, UFS_SHUTDOWN_PM);
 }
 #endif
 
